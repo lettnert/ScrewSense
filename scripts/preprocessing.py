@@ -1,6 +1,7 @@
 import argparse
 import json
 import shutil
+from collections import Counter
 from pathlib import Path
 
 
@@ -135,96 +136,132 @@ LABEL_REASSIGNMENT = {
 }
 
 
+def build_plan(
+    raw_root: Path,
+    remove_anomaly_outliers: bool = True,
+    apply_label_reassignment: bool = True,
+) -> tuple[list[tuple[Path, Path, str | None]], list[str]]:
+    """
+    Decides what happens to each raw sample, without touching any files.
+
+    File numbers are only unique within a class folder, so a reassigned sample keeps its
+    old class in the name (TIGHT_SCREW/002.csv becomes OK/TIGHT_SCREW_002.csv).
+
+    Args:
+        raw_root: Path to data/raw.
+        remove_anomaly_outliers: If True, samples listed in ANOMALIE_DETECTION_OUTLIERS are left out.
+        apply_label_reassignment: If True, samples listed in LABEL_REASSIGNMENT move to their new class.
+
+    Returns:
+        The plan with (raw csv, target csv relative to data/processed, new class or None)
+        per kept sample, and the keys of the removed samples.
+    """
+    outliers = set(ANOMALIE_DETECTION_OUTLIERS)
+    found = set()
+    plan = []
+    removed = []
+    for csv_path in sorted(raw_root.glob("*/*/*.csv")):
+        dataset, class_name = csv_path.parts[-3:-1]
+        key = f"{dataset}/{class_name}/{csv_path.name}"
+        found.add(key)
+
+        if not csv_path.with_name(f"{csv_path.stem}_label.json").exists():
+            raise FileNotFoundError(f"No label file for {csv_path}")
+        if remove_anomaly_outliers and key in outliers:
+            removed.append(key)
+            continue
+
+        new_class = LABEL_REASSIGNMENT.get(key) if apply_label_reassignment else None
+        if new_class:
+            target = Path(dataset, new_class, f"{class_name}_{csv_path.name}")
+        else:
+            target = Path(dataset, class_name, csv_path.name)
+        plan.append((csv_path, target, new_class))
+
+    # A listed sample that is missing means the raw data is not the expected one.
+    missing = (outliers | set(LABEL_REASSIGNMENT)) - found
+    if missing:
+        raise ValueError(f"Listed samples not found in {raw_root}: {sorted(missing)}")
+
+    targets = [target for _, target, _ in plan]
+    duplicates = [target for target, n in Counter(targets).items() if n > 1]
+    if duplicates:
+        raise ValueError(f"Samples would overwrite each other: {duplicates}")
+
+    return plan, removed
+
+
+def copy_sample(csv_path: Path, target_csv: Path, new_class: str | None) -> None:
+    label_path = csv_path.with_name(f"{csv_path.stem}_label.json")
+    target_label = target_csv.with_name(f"{target_csv.stem}_label.json")
+
+    target_csv.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(csv_path, target_csv)
+    if new_class:
+        label = json.loads(label_path.read_text(encoding="utf-8"))
+        label["Class"] = new_class
+        target_label.write_text(json.dumps(label, indent=4), encoding="utf-8")
+    else:
+        shutil.copy2(label_path, target_label)
+
+
+def print_summary(
+    plan: list[tuple[Path, Path, str | None]], removed: list[str], raw_root: Path
+) -> None:
+    for key in removed:
+        print(f"  SKIP (anomaly outlier): {key}")
+
+    reassigned = [(csv_path, target) for csv_path, target, new_class in plan if new_class]
+    for csv_path, target in reassigned:
+        print(f"  REASSIGN: {csv_path.relative_to(raw_root).as_posix()} -> {target.as_posix()}")
+
+    print()
+    counts = Counter(target.parts[:2] for _, target, _ in plan)
+    for dataset in sorted({dataset for dataset, _ in counts}):
+        classes = {c: n for (d, c), n in sorted(counts.items()) if d == dataset}
+        print(f"{dataset}: {sum(classes.values())} samples {classes}")
+    print(
+        f"Total: {len(plan)} samples, {len(removed)} outliers removed, "
+        f"{len(reassigned)} labels reassigned"
+    )
+
+
 def preprocess(
     raw_root: Path,
     processed_root: Path,
     remove_anomaly_outliers: bool = True,
     apply_label_reassignment: bool = True,
     apply: bool = False,
-):
+) -> None:
     """
     Runs the preprocessing pipeline from raw_root into processed_root.
 
     Args:
         raw_root: Path to data/raw.
-        processed_root: Path to data/processed. Created if it doesn't exist.
+        processed_root: Path to data/processed. Must be empty or not exist yet, so that no
+            samples of an earlier run stay behind.
         remove_anomaly_outliers: If True, samples listed in ANOMALIE_DETECTION_OUTLIERS are skipped.
         apply_label_reassignment: If True, samples listed in LABEL_REASSIGNMENT are copied
             into their new class folder, with the label json's "Class" field updated to match.
-        apply: If False (default), only prints what would happen (dry run).
-            If True, actually copies files and creates data/processed.
+        apply: If False (default), only checks the data and prints the result (dry run).
     """
-    anomaly_set = set(ANOMALIE_DETECTION_OUTLIERS)
-    reassignment_map = dict(LABEL_REASSIGNMENT)
+    plan, removed = build_plan(raw_root, remove_anomaly_outliers, apply_label_reassignment)
+    print_summary(plan, removed, raw_root)
 
-    dataset_dirs = [
-        d for d in raw_root.iterdir() if d.is_dir()
-    ]
+    target_not_empty = processed_root.exists() and any(processed_root.iterdir())
 
-    n_copied = 0
-    n_skipped_anomaly = 0
-    n_reassigned = 0
-
-    for dataset_dir in sorted(dataset_dirs):
-        dataset_name = dataset_dir.name
-        class_dirs = [d for d in dataset_dir.iterdir() if d.is_dir()]
-
-        for class_dir in sorted(class_dirs):
-            class_name = class_dir.name
-
-            for csv_path in sorted(class_dir.glob("*.csv")):
-                label_path = csv_path.with_name(csv_path.stem + "_label.json")
-                if not label_path.exists():
-                    print(f"  WARNING: no label file for {csv_path}, skipping.")
-                    continue
-
-                key = f"{dataset_name}/{class_name}/{csv_path.name}"
-
-                if remove_anomaly_outliers and key in anomaly_set:
-                    n_skipped_anomaly += 1
-                    print(f"  SKIP (anomaly outlier): {key}")
-                    continue
-
-                target_class = class_name
-                new_class = None
-                if apply_label_reassignment and key in reassignment_map:
-                    new_class = reassignment_map[key]
-                    target_class = new_class
-                    n_reassigned += 1
-
-                target_dir = processed_root / dataset_name / target_class
-                target_csv = target_dir / csv_path.name
-                target_label = target_dir / label_path.name
-
-                tag = f"  [REASSIGN {class_name} -> {new_class}]" if new_class else ""
-                print(f"  {key} -> {dataset_name}/{target_class}/{csv_path.name}{tag}")
-                n_copied += 1
-
-                if apply:
-                    target_dir.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(csv_path, target_csv)
-
-                    if new_class:
-                        with open(label_path, "r", encoding="utf-8") as f:
-                            label_data = json.load(f)
-                        label_data["Class"] = new_class
-                        with open(target_label, "w", encoding="utf-8") as f:
-                            json.dump(label_data, f, indent=4)
-                    else:
-                        shutil.copy2(label_path, target_label)
-
-    print()
-    print(f"Copied: {n_copied}")
-    print(f"Skipped (anomaly outlier): {n_skipped_anomaly} out of {len(anomaly_set)} known anomaly outliers")
-    print(f"Reassigned: {n_reassigned} out of {len(reassignment_map)} known label reassignments")
     if not apply:
-        print(
-            "\nDry run only, nothing was written. Call again with apply=True to actually create data/processed."
-        )
-    else:
-        print(f"\ndata/processed written to: {processed_root}")
+        print("\nDry run, nothing was written. Use --apply to create the data.")
+        if target_not_empty:
+            print(f"WARNING: {processed_root} is not empty, delete it before using --apply.")
+        return
 
+    if target_not_empty:
+        raise FileExistsError(f"{processed_root} is not empty, delete it first.")
 
+    for csv_path, target, new_class in plan:
+        copy_sample(csv_path, processed_root / target, new_class)
+    print(f"\nWritten to {processed_root}")
 
 
 # ---------------------------------------------------------------------------
@@ -235,7 +272,7 @@ def parse_args() -> argparse.Namespace:
     project_root = Path(__file__).resolve().parent.parent
     default_raw = project_root / "data" / "raw"
     default_processed = project_root / "data" / "processed"
- 
+
     parser = argparse.ArgumentParser(
         description="Preprocessing pipeline: copies raw data into processed, removes known outliers, and applies label reassignments."
     )
@@ -249,7 +286,7 @@ def parse_args() -> argparse.Namespace:
         "--processed-root",
         type=Path,
         default=default_processed,
-        help=f"Target path for the processed data (default: {default_processed})",
+        help=f"Target path for the processed data, must be empty or not exist yet (default: {default_processed})",
     )
     parser.add_argument(
         "--apply",
@@ -269,11 +306,11 @@ def parse_args() -> argparse.Namespace:
         help="Apply label reassignment listed in LABEL_REASSIGNMENT. Use --no-apply-label-reassignment to disable. (default: True)",
     )
     return parser.parse_args()
- 
- 
+
+
 if __name__ == "__main__":
     args = parse_args()
- 
+
     preprocess(
         raw_root=args.raw_root,
         processed_root=args.processed_root,
